@@ -194,9 +194,13 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
 		if (!filename_len)
 			goto out_free_payload;
 	} else {
-		filename_len = strscpy(filename_buf, kernel_filename, KSU_SULOG_MAX_FILENAME_LEN);
-		if (!filename_len || filename_len < 0)
-			goto out_free_payload;		
+		__u32 max_len = min(remaining, KSU_SULOG_MAX_FILENAME_LEN);
+		ssize_t copied = strscpy(filename_buf, kernel_filename, max_len);
+
+		// Same length rule as ksu_sulog_copy_filename(): count the NUL, and
+		// a name that was cut short fills the buffer. filename_len is
+		// unsigned, so -E2BIG must not land in it.
+		filename_len = copied < 0 ? max_len : (__u32)copied + 1;
 	}
 
 	remaining -= filename_len;

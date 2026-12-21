@@ -185,7 +185,8 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 			return;
 	}
 
-	if (!is_libadbroot_ok())
+	// 0 means missing, < 0 means it could not be checked; only 1 is usable
+	if (unlikely(is_libadbroot_ok() != 1))
 		return;
 
 	if (setup_ld_preload(envp_in))
