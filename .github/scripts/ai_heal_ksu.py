@@ -754,14 +754,39 @@ def apply_edit(ed):
     cur = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     search, replace = search.replace("\r\n", "\n"), replace.replace("\r\n", "\n")
     n = cur.count(search)
-    if n != 1:
-        return False, f"{rel}: the search text matches {n} times"
+    how = ""
+    if n == 1:
+        start = cur.index(search)
+        end = start + len(search)
+    else:
+        span = loose_find(cur, search) if n == 0 else None
+        if not span:
+            return False, f"{rel}: the search text matches {n} times"
+        # The AI got the spacing wrong (tabs, spaces, line ends); the text
+        # itself matches once. Keep the file's spacing around the match.
+        start, end = span
+        lead = search[:len(search) - len(search.lstrip())]
+        trail = search[len(search.rstrip()):]
+        if lead and replace.startswith(lead):
+            replace = replace[len(lead):]
+        if trail and replace.endswith(trail):
+            replace = replace[:-len(trail)]
+        how = " (spacing ignored)"
     ok, why = content_ok(rel, replace, [cur])
     if not ok or leaves_markers(replace, [cur]):
         return False, f"{rel}: refused ({why or 'conflict markers'})"
-    p.write_text(cur.replace(search, replace, 1), encoding="utf-8", newline="\n")
+    p.write_text(cur[:start] + replace + cur[end:], encoding="utf-8", newline="\n")
     git("add", "--", rel)
-    return True, f"edited {rel}"
+    return True, f"edited {rel}{how}"
+
+
+def loose_find(text, search):
+    """Where search matches text once when runs of whitespace count as equal."""
+    words = search.split()
+    if not words:
+        return None
+    hits = list(re.finditer(r"\s+".join(re.escape(w) for w in words), text))
+    return (hits[0].start(), hits[0].end()) if len(hits) == 1 else None
 
 
 def fix_round(rnd, report, locations, client):
