@@ -214,7 +214,7 @@ jobs:
           claude_args: |
             --max-turns 120
             --permission-mode acceptEdits
-            --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git grep:*),Bash(git ls-files:*),Bash(git blame:*),Bash(git add:*),Bash(git rm:*),Bash(git checkout --ours:*),Bash(git checkout --theirs:*),Bash(bash .github/scripts/compile-test.sh:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(cat:*),Bash(sort:*),Bash(diff:*),Bash(sed -n:*)"
+            --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git grep:*),Bash(git ls-files:*),Bash(git blame:*),Bash(git add:*),Bash(git rm:*),Bash(git checkout --ours:*),Bash(git checkout --theirs:*),Bash(git checkout HEAD --:*),Bash(bash .github/scripts/compile-test.sh:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(cat:*),Bash(sort:*),Bash(diff:*),Bash(sed -n:*)"
             --disallowedTools "Bash(git push:*)"
           prompt: |
             tiann/KernelSU's changes from ${{ steps.merge.outputs.synced }} to
@@ -267,6 +267,8 @@ jobs:
                uapi has must not be taken without its kernel side (rule 5).
                Port the kernel side, or leave that code out, so ksud and the
                manager still build against this branch's uapi/.
+               `git checkout HEAD -- <path>` puts a path back as this branch
+               has it.
             7. Run `bash .github/scripts/compile-test.sh`; it builds KernelSU
                into the test kernel. Fix what it reports and run it again
                until it passes.
