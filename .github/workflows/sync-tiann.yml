@@ -66,7 +66,7 @@ env:
   TARGET: ${{ vars.KSU_BRANCH || 'nongki' }}
   STAGING: ${{ vars.KSU_STAGING_BRANCH || 'nongki-staging' }}
   KERNEL_REPO: ${{ vars.KSU_TEST_KERNEL_REPO || 'https://github.com/gnadgnaoh/pos_kernel_xiaomi_sm6150' }}
-  KERNEL_BRANCH: ${{ vars.KSU_TEST_KERNEL_BRANCH || 'drop' }}
+  KERNEL_BRANCH: ${{ vars.KSU_TEST_KERNEL_BRANCH || 'stable-qpr0' }}
   KERNEL_DEFCONFIG: ${{ vars.KSU_TEST_DEFCONFIG || 'sweet_defconfig' }}
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/c85766b30cc6996057b3414cb30a8b2f0f98f75c/clang-r639965.tar.gz
   CLANG_NAME: clang-r639965
@@ -243,7 +243,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends bc bison flex libssl-dev \
             libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi > /dev/null
-          git clone -q --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" "$RUNNER_TEMP/kernel"
+          if ! git clone -q --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" "$RUNNER_TEMP/kernel"; then
+            echo "::warning::No $KERNEL_BRANCH branch in $KERNEL_REPO; testing with its default branch."
+            rm -rf "$RUNNER_TEMP/kernel"
+            git clone -q --depth 1 "$KERNEL_REPO" "$RUNNER_TEMP/kernel"
+          fi
           if [[ ! -x "$RUNNER_TEMP/clang/bin/clang" ]]; then
             mkdir -p "$RUNNER_TEMP/clang"
             curl -fsSL --retry 3 "$CLANG_URL" | tar -xz -C "$RUNNER_TEMP/clang"
