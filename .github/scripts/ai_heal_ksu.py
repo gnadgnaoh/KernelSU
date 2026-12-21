@@ -29,9 +29,15 @@ Configuration (environment):
   AI_MAX_ROUNDS, AI_HTTP_TIMEOUT, AI_MAX_SECONDS, AI_MAX_TOKENS,
   AI_REASONING_EFFORT  limits, see below
 
-Exit codes: 0 finished and checked, 1 could not finish, 2 not configured.
+When the API is overloaded, rate limited or slow, the fixer waits and tries
+every model again, until AI_MAX_SECONDS runs out. The models' answers are
+written to the log, which helps to see why a sync went the way it did.
+
+Exit codes: 0 finished and checked, 1 the AI could not finish, 2 not
+configured, 3 the API gave no usable answer (busy, out of quota, refused).
 """
 
+import http.client
 import json
 import os
 import re
@@ -57,7 +63,7 @@ UPSTREAM = os.environ.get("SYNC_UPSTREAM", "").strip()
 NOTES_PATH = os.environ.get("AI_NOTES", "").strip()
 KEPT_DELETED_FILE = os.environ.get("KEPT_DELETED_FILE", "").strip()
 MAX_ROUNDS = env_int("AI_MAX_ROUNDS", 4)
-HTTP_TIMEOUT = env_int("AI_HTTP_TIMEOUT", 600)
+HTTP_TIMEOUT = env_int("AI_HTTP_TIMEOUT", 420)
 MAX_SECONDS = env_int("AI_MAX_SECONDS", 3000)
 MAX_TOKENS = env_int("AI_MAX_TOKENS", 32768)
 EFFORT = os.environ.get("AI_REASONING_EFFORT", "high").strip()
@@ -86,7 +92,16 @@ HUNK_RE = re.compile(
     re.M | re.S,
 )
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
-QUOTA_MARKERS = ("insufficient_quota", "quota", "resource_exhausted", "exhausted", "billing", "per_day", "daily")
+# A 429 is a daily quota only when the body says so; rate limits per minute
+# come back as 429 too, with a retryDelay to wait out.
+DAILY_QUOTA_RE = re.compile(r"per[ _-]?day|insufficient_quota", re.I)
+RETRY_DELAY_RE = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"')
+# Pauses between rounds over all models when every one of them is
+# overloaded (HTTP 503), rate limited or timing out; the last one repeats
+# until AI_MAX_SECONDS runs out.
+ROUND_PAUSES = (30, 60, 120, 180, 300)
+# A model that keeps answering 429 is out of quota, whatever the body says.
+MAX_429_IN_A_ROW = 4
 
 BRANCH_CONTEXT = """\
 The repository is gnadgnaoh/KernelSU, branch nongki: tiann/KernelSU plus
@@ -113,6 +128,8 @@ CONFIG_KSU_TAMPER_SYSCALL_TABLE=y. Rules for this branch:
   rule.
 - Files this branch deleted are GKI-only and stay deleted."""
 
+WHOLE_FILE_CHARS = int(os.environ.get("AI_WHOLE_FILE_CHARS", "120000"))
+
 SYSTEM_HUNKS = BRANCH_CONTEXT + """
 
 You are given conflict hunks from applying tiann's latest changes. Each hunk
@@ -122,11 +139,16 @@ the text that replaces the whole hunk: OURS with tiann's change carried over
 where it belongs, or OURS unchanged when tiann's change does not apply here.
 Keep the lines outside the hunk in mind: the Before/After context is not part
 of the hunk and must not be repeated. Never output conflict markers.
-If a hunk cannot be resolved safely, set cannot_fix to true.
+If carrying tiann's change over also needs changes outside the hunks (for
+example in a function this branch has in place of tiann's), make them with
+edits to .c and .h files under kernel/, using the whole files given below:
+each search text must be copied exactly from outside the hunks and match once.
+Set cannot_fix to true only if even that cannot make the port right.
 Return only this JSON object:
 {"summary": "<1-3 sentences in Vietnamese: what was taken from tiann, what this branch kept>",
  "cannot_fix": false,
- "resolutions": [{"id": 0, "replacement": "<exact text>"}]}"""
+ "resolutions": [{"id": 0, "replacement": "<exact text>"}],
+ "edits": [{"path": "kernel/...", "search": "exact unique text", "replace": "new text"}]}"""
 
 SYSTEM_FIX = BRANCH_CONTEXT + """
 
@@ -271,96 +293,154 @@ def extract_json(text):
     return None
 
 
+class ApiUnavailable(RuntimeError):
+    """The API gave no usable answer: overloaded, rate limited, out of quota
+    or refusing the key. This is not the AI failing at the task."""
+
+
 class Client:
     def __init__(self, key, url, models, started):
         self.key, self.url, self.models, self.started = key, url, models, started
         self.active = None
-        self.dead = set()
+        self.dead = {}
         self.dropped = {}
         self.calls = self.tokens_in = self.tokens_out = 0
+        self.seen_429 = False
+        self.in_a_row_429 = {}
+        self.problem = ""
+
+    def remaining(self):
+        return MAX_SECONDS - (time.monotonic() - self.started)
 
     def deadline(self):
-        if time.monotonic() - self.started >= MAX_SECONDS:
+        if self.remaining() <= 0:
             raise RuntimeError(f"time limit ({MAX_SECONDS}s) reached")
 
-    def ask_model(self, name, messages):
+    def label(self, name):
+        return f"model #{self.models.index(name) + 1}"
+
+    def payload(self, name, messages):
         dropped = self.dropped.setdefault(name, set())
-        attempt = 0
+        payload = {"model": name, "temperature": 0, "messages": messages}
+        if MAX_TOKENS > 0 and "max_tokens" not in dropped:
+            payload["max_tokens"] = MAX_TOKENS
+        if "response_format" not in dropped:
+            payload["response_format"] = {"type": "json_object"}
+        if EFFORT and "reasoning_effort" not in dropped:
+            payload["reasoning_effort"] = EFFORT
+        return payload
+
+    def ask_model(self, name, messages):
+        """Asks one model once. Returns ("ok", answer), ("retry", seconds) for
+        a temporary problem, ("bad", None) for an answer that is not JSON,
+        or ("skip", None) when the model cannot take this request."""
+        dropped = self.dropped.setdefault(name, set())
         while True:
             self.deadline()
-            payload = {"model": name, "temperature": 0, "messages": messages}
-            if MAX_TOKENS > 0 and "max_tokens" not in dropped:
-                payload["max_tokens"] = MAX_TOKENS
-            if "response_format" not in dropped:
-                payload["response_format"] = {"type": "json_object"}
-            if EFFORT and "reasoning_effort" not in dropped:
-                payload["reasoning_effort"] = EFFORT
             req = urllib.request.Request(
-                self.url, data=json.dumps(payload).encode(), method="POST",
+                self.url, data=json.dumps(self.payload(name, messages)).encode(), method="POST",
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"})
             t0 = time.monotonic()
-            log(f"AI: asking model #{self.models.index(name) + 1}...")
+            log(f"AI: asking {self.label(name)}...")
             try:
-                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                    data = json.load(resp)
+                timeout = max(min(30, HTTP_TIMEOUT), min(HTTP_TIMEOUT, self.remaining()))
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
                 choice = data["choices"][0]
-                content = choice["message"].get("content") or ""
+                content = (choice.get("message") or {}).get("content") or ""
                 if isinstance(content, list):
                     content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
-                usage = data.get("usage") or {}
-                self.calls += 1
-                self.tokens_in += int(usage.get("prompt_tokens") or 0)
-                self.tokens_out += int(usage.get("completion_tokens") or 0)
-                log(f"AI: answer in {time.monotonic() - t0:.0f}s (in={usage.get('prompt_tokens')}, "
-                    f"out={usage.get('completion_tokens')}, finish={choice.get('finish_reason')})")
-                obj = extract_json(content)
-                if obj is None:
-                    log(f"AI: the answer is not JSON (length {len(content)})")
-                return obj
-            except Exception as e:  # noqa: BLE001
-                body = ""
-                if hasattr(e, "read"):
-                    try:
-                        body = e.read().decode("utf-8", "replace").replace("\n", " ")[:300]
-                    except Exception:  # noqa: BLE001
-                        body = ""
-                code = getattr(e, "code", None)
+            except urllib.error.HTTPError as e:
+                try:
+                    body = e.read().decode("utf-8", "replace")[:20000]
+                except Exception:  # noqa: BLE001
+                    body = ""
+                short = " ".join(body.split())[:300]
+                code = e.code
                 if code == 400:
                     for opt in ("reasoning_effort", "max_tokens", "response_format"):
                         if opt not in dropped and (opt != "max_tokens" or MAX_TOKENS > 0) and (opt != "reasoning_effort" or EFFORT):
-                            log(f"AI: HTTP 400 [{body}]; retrying without {opt}")
+                            log(f"AI: HTTP 400 [{short}]; retrying without {opt}")
                             dropped.add(opt)
                             break
                     else:
-                        log(f"AI: HTTP 400 [{body}]")
-                        return None
+                        log(f"AI: HTTP 400 [{short}]")
+                        self.problem = "HTTP 400"
+                        return "skip", None
                     continue
                 if code in (401, 403, 404):
-                    log(f"AI: HTTP {code} [{body}]")
-                    self.dead.add(name)
-                    return None
-                if code == 429 and any(m in body.lower() for m in QUOTA_MARKERS):
-                    log(f"AI: out of quota [{body}]")
-                    self.dead.add(name)
-                    return None
-                waits = (15, 45) if code == 429 else (5, 20)
-                if attempt >= len(waits):
-                    log(f"AI: giving up on this model: {e} [{body}]")
-                    return None
-                log(f"AI: {e} [{body}]; retrying in {waits[attempt]}s")
-                time.sleep(waits[attempt])
-                attempt += 1
+                    log(f"AI: HTTP {code} [{short}]; not using {self.label(name)} again")
+                    self.dead[name] = f"HTTP {code}"
+                    self.problem = f"HTTP {code}"
+                    return "skip", None
+                if code == 429:
+                    self.in_a_row_429[name] = self.in_a_row_429.get(name, 0) + 1
+                    if not self.seen_429:
+                        self.seen_429 = True
+                        log(f"AI: first HTTP 429 in full: {' '.join(body.split())[:2000]}")
+                    if DAILY_QUOTA_RE.search(body) or self.in_a_row_429[name] >= MAX_429_IN_A_ROW:
+                        log(f"AI: {self.label(name)} is out of quota for today")
+                        self.dead[name] = "out of quota for today"
+                        self.problem = "HTTP 429 (daily quota)"
+                        return "skip", None
+                    m = RETRY_DELAY_RE.search(body)
+                    hdr = e.headers.get("Retry-After", "") if e.headers else ""
+                    wait = float(m.group(1)) if m else float(hdr) if hdr.strip().isdigit() else 30.0
+                    log(f"AI: HTTP 429 (rate limit) from {self.label(name)}; it asks to wait {wait:.0f}s")
+                    self.problem = "HTTP 429 (rate limit)"
+                    return "retry", min(max(wait, 5.0), 120.0)
+                log(f"AI: HTTP {code} from {self.label(name)} [{short}]")
+                self.problem = f"HTTP {code}"
+                return ("retry", 0.0) if code >= 500 or code == 408 else ("skip", None)
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, KeyError, IndexError,
+                    TypeError, AttributeError) as e:
+                log(f"AI: {self.label(name)} failed after {time.monotonic() - t0:.0f}s: {e}")
+                self.problem = f"{type(e).__name__}: {str(e)[:120]}"
+                return "retry", 0.0
+            self.in_a_row_429[name] = 0
+            usage = data.get("usage") or {}
+            self.calls += 1
+            self.tokens_in += int(usage.get("prompt_tokens") or 0)
+            self.tokens_out += int(usage.get("completion_tokens") or 0)
+            finish = choice.get("finish_reason")
+            log(f"AI: answer in {time.monotonic() - t0:.0f}s (in={usage.get('prompt_tokens')}, "
+                f"out={usage.get('completion_tokens')}, finish={finish})")
+            log("AI said: " + capped(content, 6000).replace("\n", "\n  | "))
+            obj = extract_json(content)
+            if obj is None:
+                log(f"AI: the answer is not JSON (length {len(content)}, finish={finish})")
+                self.problem = "answer was not JSON"
+                return "bad", None
+            return "ok", obj
 
     def ask(self, messages):
-        order = ([self.active] if self.active else []) + [m for m in self.models if m != self.active]
-        for name in order:
-            if name in self.dead:
+        bad = {}
+        pauses = list(ROUND_PAUSES)
+        while True:
+            order = ([self.active] if self.active else []) + [m for m in self.models if m != self.active]
+            live = [m for m in order if m not in self.dead and bad.get(m, 0) < 2]
+            if not live:
+                if len(self.dead) == len(self.models):
+                    raise ApiUnavailable("no model can be used: " + ", ".join(
+                        f"{self.label(m)} {why}" for m, why in self.dead.items()))
+                raise RuntimeError(f"no model gave a usable answer ({self.problem})")
+            wait = None
+            for name in live:
+                status, val = self.ask_model(name, messages)
+                if status == "ok":
+                    self.active = name
+                    return val
+                if status == "retry":
+                    wait = max(wait or 0.0, val)
+                else:
+                    bad[name] = bad.get(name, 0) + (1 if status == "bad" else 2)
+            if wait is None:
                 continue
-            obj = self.ask_model(name, messages)
-            if obj is not None:
-                self.active = name
-                return obj
-        raise RuntimeError("no model gave a usable answer")
+            pause = max(wait, pauses.pop(0) if len(pauses) > 1 else pauses[0])
+            if self.remaining() < pause + 120:
+                raise ApiUnavailable(f"the API stayed unavailable until the time limit ({self.problem})")
+            log(f"AI: no model could answer this round ({self.problem}); trying again in {pause:.0f}s")
+            time.sleep(pause)
 
 
 def capped(text, cap):
@@ -435,8 +515,12 @@ def hunk_payload(gid, rel, idx, count, text, m):
     return "\n".join(parts) + "\n"
 
 
+def said_cannot(res):
+    return str(res.get("cannot_fix")).strip().lower() in ("true", "1", "yes")
+
+
 def resolve_conflicts(files, client):
-    states, items = {}, []
+    states, items, extra = {}, [], []
     for rel in files:
         path = ROOT / rel
         if not path.is_file():
@@ -473,14 +557,23 @@ def resolve_conflicts(files, client):
             for rel in files_here)
         prompt = (f"## tiann commits being taken in\n{tiann_log(limit=80)}\n\n{context}\n\n"
                   f"## Conflict hunks (request {n} of {len(batches)})\n" + "\n".join(it[3] for it in batch))
+        whole, budget = [], WHOLE_FILE_CHARS
+        for rel in files_here:
+            body = states[rel][0]
+            if fix_target_ok(rel) and len(body) <= budget:
+                whole.append(f"### This branch's whole {rel}, conflicts marked\n````\n{body}\n````")
+                budget -= len(body)
+        if whole:
+            prompt += "\n\n## Whole files, for edits outside the hunks\n" + "\n".join(whole)
         res = client.ask([{"role": "system", "content": SYSTEM_HUNKS}, {"role": "user", "content": prompt}])
-        if res.get("cannot_fix"):
+        if said_cannot(res):
             raise RuntimeError(f"the AI could not resolve these hunks: {str(res.get('summary', ''))[:500]}")
         if res.get("summary"):
             notes["summaries"].append(str(res["summary"])[:1000])
         for r in res.get("resolutions") or []:
             if isinstance(r, dict) and isinstance(r.get("id"), int) and isinstance(r.get("replacement"), str):
                 answers[r["id"]] = r["replacement"].replace("\r\n", "\n")
+        extra += [ed for ed in res.get("edits") or [] if isinstance(ed, dict)]
     for rel, (text, matches) in states.items():
         out, pos = [], 0
         for idx, m in enumerate(matches):
@@ -502,6 +595,12 @@ def resolve_conflicts(files, client):
         git("add", "--", rel)
         notes["resolved"].append(f"{rel} ({len(matches)} hunk)")
         log(f"  resolved {rel} ({len(matches)} hunk(s))")
+    for ed in extra:
+        ok, msg = apply_edit(ed)
+        log(f"  {msg} (outside the hunks)")
+        if not ok:
+            raise RuntimeError(f"could not apply the AI's edit outside the hunks: {msg}")
+        notes["resolved"].append(f"{msg} (ngoài vùng xung đột)")
 
 
 def changed_files():
@@ -655,14 +754,39 @@ def apply_edit(ed):
     cur = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     search, replace = search.replace("\r\n", "\n"), replace.replace("\r\n", "\n")
     n = cur.count(search)
-    if n != 1:
-        return False, f"{rel}: the search text matches {n} times"
+    how = ""
+    if n == 1:
+        start = cur.index(search)
+        end = start + len(search)
+    else:
+        span = loose_find(cur, search) if n == 0 else None
+        if not span:
+            return False, f"{rel}: the search text matches {n} times"
+        # The AI got the spacing wrong (tabs, spaces, line ends); the text
+        # itself matches once. Keep the file's spacing around the match.
+        start, end = span
+        lead = search[:len(search) - len(search.lstrip())]
+        trail = search[len(search.rstrip()):]
+        if lead and replace.startswith(lead):
+            replace = replace[len(lead):]
+        if trail and replace.endswith(trail):
+            replace = replace[:-len(trail)]
+        how = " (spacing ignored)"
     ok, why = content_ok(rel, replace, [cur])
     if not ok or leaves_markers(replace, [cur]):
         return False, f"{rel}: refused ({why or 'conflict markers'})"
-    p.write_text(cur.replace(search, replace, 1), encoding="utf-8", newline="\n")
+    p.write_text(cur[:start] + replace + cur[end:], encoding="utf-8", newline="\n")
     git("add", "--", rel)
-    return True, f"edited {rel}"
+    return True, f"edited {rel}{how}"
+
+
+def loose_find(text, search):
+    """Where search matches text once when runs of whitespace count as equal."""
+    words = search.split()
+    if not words:
+        return None
+    hits = list(re.finditer(r"\s+".join(re.escape(w) for w in words), text))
+    return (hits[0].start(), hits[0].end()) if len(hits) == 1 else None
 
 
 def fix_round(rnd, report, locations, client):
@@ -688,7 +812,7 @@ def fix_round(rnd, report, locations, client):
         items = res["inspect"] if isinstance(res["inspect"], list) else [res["inspect"]]
         answers = [f"### {i}: {json.dumps(it)[:200]}\n{inspect(it)}" for i, it in enumerate(items[:5], 1)]
         messages.append({"role": "user", "content": capped("\n\n".join(answers), 40000) + "\n\nNow return the edits JSON."})
-    if res.get("cannot_fix"):
+    if said_cannot(res):
         raise RuntimeError(f"the AI could not fix the checks: {str(res.get('summary', ''))[:500]}")
     applied = []
     for ed in res.get("edits") or []:
@@ -742,6 +866,10 @@ def main():
         write_notes(None)
         return 2
     client = Client(key, url, models, started)
+    log(f"AI: {len(models)} model(s) in AI_MODEL, tried in that order.")
+    if len(models) == 1:
+        log("AI: with one model there is nothing to fall back on while it is busy; "
+            "AI_MODEL takes several, separated by commas.")
     try:
         files = settle_special_entries()
         if files:
@@ -762,6 +890,11 @@ def main():
         notes["result"] = "Kết quả: AI chưa làm xong, kiểm tra vẫn lỗi."
         log(f"Checks still fail:\n{report[:3000]}")
         return 1
+    except ApiUnavailable as e:
+        notes["result"] = (f"Kết quả: không gọi được API AI ({str(e)[:300]}). "
+                           "Đây là lỗi phía API (quá tải, hết quota, sai key), không phải AI sửa sai.")
+        log(f"AI fixer stopped, the API gave no usable answer: {e}")
+        return 3
     except Exception as e:  # noqa: BLE001
         notes["result"] = f"Kết quả: AI dừng giữa chừng ({str(e)[:300]})."
         log(f"AI fixer stopped: {e}")
