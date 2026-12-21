@@ -496,7 +496,14 @@ void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_pt
 #endif
 
 static bool safe_mode_flag = false;
+static bool fastbootd_flag = false;
 #define VOLUME_PRESS_THRESHOLD_COUNT 3
+
+bool ksu_is_fastbootd_requested(void)
+{
+	return !ksu_boot_completed && fastbootd_flag;
+}
+
 bool ksu_is_safe_mode()
 {
 	// don't need to check again, userspace may call multiple times
@@ -531,7 +538,12 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 		pr_info("KEY_VOLUMEDOWN press detected!\n");
 	}
 
-	if (code == KEY_VOLUMEUP) {
+	/*
+	 * Volume Up three times asks for fastbootd (tiann #3684). Count real
+	 * presses only (value 1): a Volume Up still held from the bootloader
+	 * key combo would otherwise get there through autorepeat (value 2).
+	 */
+	if (code == KEY_VOLUMEUP && value == 1) {
 		vol_up_cnt++;
 		pr_info("KEY_VOLUMEUP press detected!\n");
 	}
@@ -545,9 +557,14 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	 * since unregging is done anyway on ksu_is_safe_mode() or on_post_fs_data() we just dont bother.
 	 *
 	 */
-	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT || vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT) {
-		pr_info("volume keys pressed max times, safe mode detected!\n");
+	if (vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT && !safe_mode_flag) {
+		pr_info("volume down pressed max times, safe mode detected!\n");
 		safe_mode_flag = true;
+	}
+
+	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT && !fastbootd_flag) {
+		pr_info("volume up pressed max times, fastbootd rescue requested!\n");
+		fastbootd_flag = true;
 	}
 }
 
