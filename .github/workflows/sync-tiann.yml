@@ -1,0 +1,428 @@
+name: Sync with tiann/KernelSU
+
+# Takes tiann/KernelSU main into the non-GKI branch every day, as one commit
+# per sync on top of the branch; its Tiann-Synced trailer records how far it
+# got. The branch keeps its own .github/: the Actions token may not push
+# workflow changes, and the compile check has to stay as it is.
+#
+# A sync goes straight onto the branch when it leaves kernel/ and uapi/ alone
+# and KernelSU still compiles into the test kernel. Any other sync is finished
+# by Claude when ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN is set, has to
+# compile, and then waits on the staging branch until someone runs this
+# workflow by hand with "promote" ticked. That covers conflicts, kernel-side
+# changes from tiann, and changes to ksud or the manager's native code while
+# this branch's uapi/ differs from tiann's: those may call into the kernel
+# for something this branch does not have.
+
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+    inputs:
+      promote:
+        description: Move the non-GKI branch up to the staging branch
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-tiann
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM: https://github.com/tiann/KernelSU
+  UPSTREAM_BRANCH: main
+  TARGET: ${{ vars.KSU_BRANCH || 'nongki' }}
+  STAGING: ${{ vars.KSU_STAGING_BRANCH || 'nongki-staging' }}
+  KERNEL_REPO: ${{ vars.KSU_TEST_KERNEL_REPO || 'https://github.com/gnadgnaoh/pos_kernel_xiaomi_sm6150' }}
+  KERNEL_BRANCH: ${{ vars.KSU_TEST_KERNEL_BRANCH || 'drop' }}
+  KERNEL_DEFCONFIG: ${{ vars.KSU_TEST_DEFCONFIG || 'sweet_defconfig' }}
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/c85766b30cc6996057b3414cb30a8b2f0f98f75c/clang-r639965.tar.gz
+  CLANG_NAME: clang-r639965
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  promote:
+    if: github.event_name == 'workflow_dispatch' && inputs.promote
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 0
+
+      - name: Move the branch up to staging
+        run: |
+          git fetch -q origin "$STAGING"
+          staging=$(git rev-parse FETCH_HEAD)
+          if [[ "$staging" == "$(git rev-parse HEAD)" ]]; then
+            echo "$TARGET is already at $STAGING." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor HEAD "$staging"; then
+            echo "::error::$STAGING does not build on $TARGET; let the sync run again."
+            exit 1
+          fi
+          git push origin "$staging:refs/heads/$TARGET"
+          echo "$TARGET is now at $staging." | tee -a "$GITHUB_STEP_SUMMARY"
+          for n in $(gh issue list --label sync --state open --json number --jq '.[].number' 2> /dev/null); do
+            gh issue close "$n" --comment "Đã đưa lên \`$TARGET\` (\`${staging:0:12}\`)." || true
+          done
+
+  sync:
+    if: github.event_name == 'schedule' || !inputs.promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HAS_AI: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 0
+
+      - name: Take in tiann/KernelSU
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          target=$(git rev-parse HEAD)
+
+          # A sync that still waits on staging is built on, so that its
+          # resolution is kept.
+          pending=false
+          if git fetch -q origin "$STAGING" 2> /dev/null; then
+            staging=$(git rev-parse FETCH_HEAD)
+            if [[ "$staging" != "$target" ]] && git merge-base --is-ancestor "$target" "$staging"; then
+              git checkout -q --detach "$staging"
+              pending=true
+            fi
+          fi
+
+          git fetch -q --no-tags "$UPSTREAM" "$UPSTREAM_BRANCH"
+          upstream=$(git rev-parse FETCH_HEAD)
+          # The tiann commit taken in last: the newest Tiann-Synced trailer,
+          # else the point where the branch left tiann.
+          synced=$(git log -1 --format=%B -E --grep='^Tiann-Synced: [0-9a-f]{40}$' HEAD |
+            sed -n 's/^Tiann-Synced: //p' | tail -n 1)
+          if [[ -z "$synced" ]] || ! git cat-file -e "$synced^{commit}" 2> /dev/null; then
+            synced=$(git merge-base HEAD "$upstream")
+          fi
+          {
+            echo "pending=$pending"
+            echo "upstream=$upstream"
+            echo "synced=$synced"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$synced" == "$upstream" ]] || git merge-base --is-ancestor "$upstream" "$synced"; then
+            echo "Already has tiann/KernelSU ${upstream:0:12} (waiting on staging: $pending)."
+            echo "state=current" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "state=merging" >> "$GITHUB_OUTPUT"
+          git log --oneline --no-merges "$synced..$upstream" > "$RUNNER_TEMP/upstream-commits.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/upstream-commits.txt") new commits in tiann/KernelSU."
+
+          # tiann's changes since the last sync, applied as one commit with
+          # the tree taken in last time as the base.
+          change=$(git commit-tree "$upstream^{tree}" -p "$synced" \
+            -m "tiann/KernelSU ${synced:0:12}..${upstream:0:12}")
+          git cherry-pick --no-commit "$change" || true
+          git cherry-pick --quit 2> /dev/null || true
+
+          # Files this branch deleted (GKI-only code) stay deleted, and the
+          # branch keeps its own .github/.
+          git status --porcelain=v1 | awk '$1 == "DU" || $1 == "DD" { print $2 }' \
+            > "$RUNNER_TEMP/kept-deleted.txt"
+          while read -r f; do git rm -q -- "$f"; done < "$RUNNER_TEMP/kept-deleted.txt"
+          git rm -r -q --cached --ignore-unmatch -- .github
+          git checkout HEAD -- .github
+          git clean -fdq -- .github
+
+          git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+          git diff --cached --name-only HEAD -- kernel uapi > "$RUNNER_TEMP/kernel-changes.txt"
+          conflicts=false kernel_changed=false uapi_behind=false
+          [[ ! -s "$RUNNER_TEMP/conflicts.txt" ]] || conflicts=true
+          [[ ! -s "$RUNNER_TEMP/kernel-changes.txt" ]] || kernel_changed=true
+          # ksud and the manager's JNI code are what call into the kernel. While
+          # this branch's uapi/ is not tiann's, new code there may call what this
+          # kernel does not have.
+          git diff --name-only "$synced" "$upstream" -- userspace manager/app/src/main/cpp \
+            > "$RUNNER_TEMP/caller-changes.txt"
+          if [[ -s "$RUNNER_TEMP/caller-changes.txt" ]] &&
+            ! git diff --cached --quiet "$upstream" -- uapi; then
+            uapi_behind=true
+          fi
+          echo "conflicts=$conflicts" >> "$GITHUB_OUTPUT"
+          echo "uapi_behind=$uapi_behind" >> "$GITHUB_OUTPUT"
+          if [[ $conflicts == true || $kernel_changed == true || $uapi_behind == true ]]; then
+            echo "needs_ai=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_ai=false" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "kept_deleted<<KEPT_DELETED_END"
+            cat "$RUNNER_TEMP/kept-deleted.txt"
+            echo "KEPT_DELETED_END"
+          } >> "$GITHUB_OUTPUT"
+          echo "Conflicts:"; sed 's/^/  /' "$RUNNER_TEMP/conflicts.txt"
+          echo "Kernel side changed:"; sed 's/^/  /' "$RUNNER_TEMP/kernel-changes.txt"
+          echo "uapi/ differs from tiann's while ksud or JNI code changed: $uapi_behind"
+          echo "Kept deleted:"; sed 's/^/  /' "$RUNNER_TEMP/kept-deleted.txt"
+
+      - name: Restore clang
+        id: clang-cache
+        if: steps.merge.outputs.state == 'merging'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/clang
+          key: ${{ env.CLANG_NAME }}
+
+      - name: Get the test kernel and clang
+        if: steps.merge.outputs.state == 'merging'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bc bison flex libssl-dev \
+            libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi > /dev/null
+          git clone -q --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" "$RUNNER_TEMP/kernel"
+          if [[ ! -x "$RUNNER_TEMP/clang/bin/clang" ]]; then
+            mkdir -p "$RUNNER_TEMP/clang"
+            curl -fsSL --retry 3 "$CLANG_URL" | tar -xz -C "$RUNNER_TEMP/clang"
+          fi
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -n 1
+
+      - name: Save clang
+        if: steps.merge.outputs.state == 'merging' && steps.clang-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/clang
+          key: ${{ env.CLANG_NAME }}
+
+      - name: Let Claude finish the sync
+        id: claude
+        if: steps.merge.outputs.state == 'merging' && steps.merge.outputs.needs_ai == 'true' && env.HAS_AI == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: |
+            --max-turns 120
+            --permission-mode acceptEdits
+            --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git grep:*),Bash(git ls-files:*),Bash(git blame:*),Bash(git add:*),Bash(git rm:*),Bash(git checkout --ours:*),Bash(git checkout --theirs:*),Bash(bash .github/scripts/compile-test.sh:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(cat:*),Bash(sort:*),Bash(diff:*),Bash(sed -n:*)"
+            --disallowedTools "Bash(git push:*)"
+          prompt: |
+            tiann/KernelSU's changes from ${{ steps.merge.outputs.synced }} to
+            ${{ steps.merge.outputs.upstream }} are being applied to this
+            repository's non-GKI branch in the current directory, as one
+            commit; `git status` shows where it stopped. `git log` and
+            `git diff` over that range show tiann's commits; `git diff --cached
+            HEAD` shows what is applied so far.
+
+            The branch is tiann/KernelSU plus backslashxx's xxKSU work, which
+            makes KernelSU run on non-GKI kernels (Linux 3.x to 5.x). It is
+            built into a Linux 4.14 arm64 kernel with CONFIG_KSU=y and
+            CONFIG_KSU_TAMPER_SYSCALL_TABLE=y.
+
+            Finish the sync:
+
+            1. Resolve every unmerged path and stage it with git add or
+               git rm. Leave no conflict markers. Also read the kernel/ and
+               uapi/ changes that applied without conflicts and fix any that
+               do not suit this branch.
+            2. Keep this branch's non-GKI design: its hooks (syscall table
+               tampering, LSM hooks, arm64 branch-link hooks), its compat
+               code (kernel/compat, kernel/downstream, kernel/infra) and the
+               unity build in kernel/Makefile. Files the branch deleted are
+               GKI-only (tracepoint hooks, Kbuild, DDK scripts) and stay
+               deleted; these files tiann changed were kept deleted already,
+               so look at tiann's change to them only to see whether part of
+               it belongs elsewhere:
+               ${{ steps.merge.outputs.kept_deleted }}
+            3. Take tiann's fixes and features where they make sense on a
+               non-GKI kernel. Adapt them to this branch's structure and to
+               old kernel APIs with the compat helpers it already has; a new
+               .c file has to join the unity build. Leave out what only makes
+               sense on GKI.
+            4. The branch keeps its own copy of the uapi headers in
+               kernel/include/uapi/ (tiann has a symlink to uapi/ there).
+               When the sync changes uapi/*.h, make the same change in
+               kernel/include/uapi/ unless it clashes with the non-GKI code.
+            5. The manager only works when its uapi version
+               (KERNEL_SU_UAPI_VERSION in uapi/supercall.h) equals the
+               kernel's (kernel/include/uapi/supercall.h). If you take a
+               tiann change that raises it, port its kernel side completely
+               and raise both. If you leave a change's kernel side out, also
+               leave out its uapi and userspace side, so both versions stay
+               as they are.
+            6. `git diff --cached ${{ steps.merge.outputs.upstream }} -- uapi`
+               shows where this branch's uapi/ differs from tiann's. Check the
+               changes to userspace/ and manager/app/src/main/cpp/ in the
+               range: code that needs an ioctl, struct or field only tiann's
+               uapi has must not be taken without its kernel side (rule 5).
+               Port the kernel side, or leave that code out, so ksud and the
+               manager still build against this branch's uapi/.
+            7. Run `bash .github/scripts/compile-test.sh`; it builds KernelSU
+               into the test kernel. Fix what it reports and run it again
+               until it passes.
+            8. Stage every file you change, and leave .github/ alone. Do not
+               commit, push, reset or switch branches: the workflow commits.
+            9. Last, write sync-notes.md in the repository root, in
+               Vietnamese, and do not stage it: a short list of what you
+               took from tiann, what you adapted and how, and what you left
+               out and why.
+
+      - name: Commit the sync
+        if: steps.merge.outputs.state == 'merging'
+        env:
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream }}
+          SYNCED: ${{ steps.merge.outputs.synced }}
+        run: |
+          if [[ -f sync-notes.md ]]; then
+            git rm -q --cached --ignore-unmatch sync-notes.md
+            mv sync-notes.md "$RUNNER_TEMP/sync-notes.md"
+          fi
+          # Whatever happened above, the branch keeps its own .github/.
+          git rm -r -q --cached --ignore-unmatch -- .github
+          git checkout HEAD -- .github
+          git clean -fdq -- .github
+          if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+            echo "::error::Conflicts are left in:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          git add -u
+          marked=$(git diff --cached --name-only --diff-filter=d HEAD -z |
+            xargs -0 -r grep -l -E '^(<<<<<<<|>>>>>>>)( |$)' || true)
+          if [[ -n "$marked" ]]; then
+            echo "::error::Conflict markers are left in:"
+            echo "$marked"
+            exit 1
+          fi
+          {
+            echo "Sync with tiann/KernelSU ${UPSTREAM_SHA:0:12}"
+            echo
+            n=$(wc -l < "$RUNNER_TEMP/upstream-commits.txt")
+            echo "Takes in $n commit$( ((n == 1)) || echo s) from $UPSTREAM (${SYNCED:0:12}..${UPSTREAM_SHA:0:12})."
+            if [[ -s "$RUNNER_TEMP/conflicts.txt" ]]; then
+              echo
+              echo "Conflicts finished by Claude in:"
+              sed 's/^/  /' "$RUNNER_TEMP/conflicts.txt"
+            fi
+            echo
+            echo "Tiann-Synced: $UPSTREAM_SHA"
+          } > "$RUNNER_TEMP/commit-msg.txt"
+          git commit -q --allow-empty -F "$RUNNER_TEMP/commit-msg.txt"
+          # The compile check below sees exactly what was committed.
+          git clean -ffdq
+          git log -1 --format='%H %s'
+
+      - name: Check that KernelSU still compiles
+        if: steps.merge.outputs.state == 'merging'
+        run: bash .github/scripts/compile-test.sh
+
+      - name: Publish
+        if: steps.merge.outputs.state == 'merging'
+        env:
+          AUTO: ${{ steps.merge.outputs.pending == 'false' && steps.merge.outputs.needs_ai == 'false' }}
+          PENDING: ${{ steps.merge.outputs.pending }}
+          UAPI_BEHIND: ${{ steps.merge.outputs.uapi_behind }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream }}
+          CLAUDE_RAN: ${{ steps.claude.outcome == 'success' }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [[ "$AUTO" == true ]]; then
+            git push origin "HEAD:refs/heads/$TARGET"
+            echo "$TARGET is now at $head (tiann/KernelSU ${UPSTREAM_SHA:0:12})." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push -f origin "HEAD:refs/heads/$STAGING"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "tiann/KernelSU \`${UPSTREAM_SHA:0:12}\` đã được đưa vào \`$STAGING\` (\`${head:0:12}\`) và KernelSU vẫn biên dịch được vào kernel thử (\`$KERNEL_BRANCH\`, \`$KERNEL_DEFCONFIG\`)."
+            echo
+            echo "Lý do phải chờ:"
+            if [[ "$PENDING" == true ]]; then
+              echo "- Lần đồng bộ trước vẫn đang chờ trên \`$STAGING\`; lần này được xếp lên trên nó."
+            fi
+            if [[ -s "$RUNNER_TEMP/conflicts.txt" ]]; then
+              echo "- Có xung đột: $(paste -sd ' ' "$RUNNER_TEMP/conflicts.txt")"
+            fi
+            if [[ -s "$RUNNER_TEMP/kernel-changes.txt" ]]; then
+              echo "- tiann sửa phần kernel (kernel/ hoặc uapi/)."
+            fi
+            if [[ "$UAPI_BEHIND" == true ]]; then
+              echo "- uapi/ của nhánh này khác tiann, mà tiann lại sửa ksud hoặc JNI của manager: code mới có thể gọi thứ kernel này chưa có."
+            fi
+            echo
+            if [[ "$CLAUDE_RAN" == true ]]; then
+              echo "Claude đã xem lại và hoàn tất phần này."
+            elif [[ "$HAS_AI" != true ]]; then
+              echo "Chưa có ANTHROPIC_API_KEY hay CLAUDE_CODE_OAUTH_TOKEN, nên chưa có AI xem lại."
+            fi
+            echo
+            echo "- Thay đổi: $url/compare/$TARGET...$STAGING"
+            echo "- Lần chạy: $url/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "Muốn thử trước: trong builder đổi setupArg của KernelSU thành \`$STAGING\` rồi build. Muốn nhận: Actions → $GITHUB_WORKFLOW → Run workflow, tick **promote**."
+            if [[ -f "$RUNNER_TEMP/sync-notes.md" ]]; then
+              echo
+              echo "### Ghi chú của Claude"
+              echo
+              cat "$RUNNER_TEMP/sync-notes.md"
+            fi
+            if [[ -s "$RUNNER_TEMP/kept-deleted.txt" ]]; then
+              echo
+              echo "<details><summary>File tiann sửa nhưng nhánh này đã xoá (vẫn để xoá)</summary>"
+              echo
+              sed 's/^/- /' "$RUNNER_TEMP/kept-deleted.txt"
+              echo
+              echo "</details>"
+            fi
+            echo
+            echo "<details><summary>Commit mới của tiann</summary>"
+            echo
+            sed 's/^/- /' "$RUNNER_TEMP/upstream-commits.txt"
+            echo
+            echo "</details>"
+          } > "$RUNNER_TEMP/issue.md"
+          cat "$RUNNER_TEMP/issue.md" >> "$GITHUB_STEP_SUMMARY"
+          post() {
+            local n
+            gh label create sync --color 0E8A16 --description "tiann/KernelSU sync" 2> /dev/null || true
+            n=$(gh issue list --label sync --state open --json number --jq '.[0].number // empty') || return 1
+            if [[ -n "$n" ]]; then
+              gh issue comment "$n" --body-file "$2"
+            else
+              gh issue create --label sync --title "$1" --body-file "$2"
+            fi
+          }
+          post "tiann/KernelSU đang chờ trên $STAGING" "$RUNNER_TEMP/issue.md" ||
+            echo "::warning::Could not post an issue; turn issues on in the repository settings."
+
+      - name: Report a failed sync
+        if: failure()
+        env:
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream }}
+        run: |
+          body="Lần đồng bộ tiann/KernelSU \`${UPSTREAM_SHA:0:12}\` không xong, \`$TARGET\` giữ nguyên: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [[ -s "$RUNNER_TEMP/conflicts.txt" && "$HAS_AI" != true ]]; then
+            body="$body"$'\n\n'"Có xung đột mà chưa có ANTHROPIC_API_KEY hay CLAUDE_CODE_OAUTH_TOKEN để AI xử lý:"$'\n'"$(sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt")"
+          fi
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          post() {
+            local n
+            gh label create sync --color 0E8A16 --description "tiann/KernelSU sync" 2> /dev/null || true
+            n=$(gh issue list --label sync --state open --json number --jq '.[0].number // empty') || return 1
+            if [[ -z "$n" ]]; then
+              gh issue create --label sync --title "Đồng bộ tiann/KernelSU bị lỗi" --body "$body"
+            elif [[ -z "$UPSTREAM_SHA" ]] || ! gh issue view "$n" --comments | grep -qF "${UPSTREAM_SHA:0:12}"; then
+              gh issue comment "$n" --body "$body"
+            fi
+          }
+          post || echo "::warning::Could not post an issue; turn issues on in the repository settings."
