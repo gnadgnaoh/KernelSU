@@ -5,6 +5,21 @@
 #define KSU_COMPAT_USE_SELINUX_STATE
 #endif
 
+// avc_has_perm() took &selinux_state from 4.17 (or a backport) until 6.4
+#if defined(KSU_COMPAT_USE_SELINUX_STATE) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
+#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
+#else
+#define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
+#endif
+
+// older kernels keep current_sid() private to security/selinux/hooks.c
+#ifdef KSU_COMPAT_HAS_CURRENT_SID
+#define ksu_current_sid() current_sid()
+#else
+#define ksu_current_sid() \
+	(((const struct task_security_struct *)selinux_cred(current_cred()))->sid)
+#endif
+
 #define KERNEL_SU_DOMAIN "ksu"
 #define KERNEL_SU_FILE "ksu_file"
 
