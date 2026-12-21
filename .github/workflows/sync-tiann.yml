@@ -7,12 +7,20 @@ name: Sync with tiann/KernelSU
 #
 # A sync goes straight onto the branch when it leaves kernel/ and uapi/ alone
 # and KernelSU still compiles into the test kernel. Any other sync is finished
-# by Claude when ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN is set, has to
-# compile, and then waits on the staging branch until someone runs this
-# workflow by hand with "promote" ticked. That covers conflicts, kernel-side
-# changes from tiann, and changes to ksud or the manager's native code while
-# this branch's uapi/ differs from tiann's: those may call into the kernel
-# for something this branch does not have.
+# by an AI, has to pass the checks, and then waits on the staging branch until
+# someone runs this workflow by hand with "promote" ticked. That covers
+# conflicts, kernel-side changes from tiann, and changes to ksud or the
+# manager's native code while this branch's uapi/ differs from tiann's: those
+# may call into the kernel for something this branch does not have.
+#
+# The AI is .github/scripts/ai_heal_ksu.py when the AI_API_KEY secret and the
+# AI_API_URL and AI_MODEL variables (or secrets) are set; it works with any
+# OpenAI-compatible chat completions API. AI_MODEL may list several models,
+# separated by commas, tried in order. Without those it is Claude, when
+# ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN is set. The checks are
+# .github/scripts/compile-test.sh (KernelSU builds into the test kernel) and
+# .github/scripts/check-uapi.py (kernel/include/uapi/ and the ioctl table
+# match uapi/).
 
 on:
   schedule:
@@ -81,6 +89,7 @@ jobs:
     timeout-minutes: 120
     env:
       HAS_AI: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+      HAS_FIXER: ${{ secrets.AI_API_KEY != '' && (vars.AI_API_URL || secrets.AI_API_URL) != '' && (vars.AI_MODEL || secrets.AI_MODEL) != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -203,9 +212,24 @@ jobs:
           path: ${{ runner.temp }}/clang
           key: ${{ env.CLANG_NAME }}
 
+      - name: Let the AI fixer finish the sync
+        id: fixer
+        if: steps.merge.outputs.state == 'merging' && steps.merge.outputs.needs_ai == 'true' && env.HAS_FIXER == 'true'
+        timeout-minutes: 80
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_API_URL: ${{ vars.AI_API_URL || secrets.AI_API_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL }}
+          SYNC_BASE: ${{ steps.merge.outputs.synced }}
+          SYNC_UPSTREAM: ${{ steps.merge.outputs.upstream }}
+          AI_NOTES: ${{ runner.temp }}/ai-notes.md
+          KEPT_DELETED_FILE: ${{ runner.temp }}/kept-deleted.txt
+          GH_TOKEN: ""
+        run: python3 -I .github/scripts/ai_heal_ksu.py
+
       - name: Let Claude finish the sync
         id: claude
-        if: steps.merge.outputs.state == 'merging' && steps.merge.outputs.needs_ai == 'true' && env.HAS_AI == 'true'
+        if: steps.merge.outputs.state == 'merging' && steps.merge.outputs.needs_ai == 'true' && env.HAS_AI == 'true' && env.HAS_FIXER != 'true'
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -214,7 +238,7 @@ jobs:
           claude_args: |
             --max-turns 120
             --permission-mode acceptEdits
-            --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git grep:*),Bash(git ls-files:*),Bash(git blame:*),Bash(git add:*),Bash(git rm:*),Bash(git checkout --ours:*),Bash(git checkout --theirs:*),Bash(git checkout HEAD --:*),Bash(bash .github/scripts/compile-test.sh:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(cat:*),Bash(sort:*),Bash(diff:*),Bash(sed -n:*)"
+            --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git grep:*),Bash(git ls-files:*),Bash(git blame:*),Bash(git add:*),Bash(git rm:*),Bash(git checkout --ours:*),Bash(git checkout --theirs:*),Bash(git checkout HEAD --:*),Bash(bash .github/scripts/compile-test.sh:*),Bash(python3 -I .github/scripts/check-uapi.py:*),Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(cat:*),Bash(sort:*),Bash(diff:*),Bash(sed -n:*)"
             --disallowedTools "Bash(git push:*)"
           prompt: |
             tiann/KernelSU's changes from ${{ steps.merge.outputs.synced }} to
@@ -270,8 +294,11 @@ jobs:
                `git checkout HEAD -- <path>` puts a path back as this branch
                has it.
             7. Run `bash .github/scripts/compile-test.sh`; it builds KernelSU
-               into the test kernel. Fix what it reports and run it again
-               until it passes.
+               into the test kernel. Then run
+               `python3 -I .github/scripts/check-uapi.py`; it checks that
+               kernel/include/uapi/ and the ioctl table in
+               kernel/supercall/dispatch.c match uapi/. Fix what they report
+               and run them again until both pass.
             8. Stage every file you change, and leave .github/ alone. Do not
                commit, push, reset or switch branches: the workflow commits.
             9. Last, write sync-notes.md in the repository root, in
@@ -284,6 +311,7 @@ jobs:
         env:
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream }}
           SYNCED: ${{ steps.merge.outputs.synced }}
+          FIXER_RAN: ${{ steps.fixer.outcome == 'success' }}
         run: |
           if [[ -f sync-notes.md ]]; then
             git rm -q --cached --ignore-unmatch sync-notes.md
@@ -313,7 +341,11 @@ jobs:
             echo "Takes in $n commit$( ((n == 1)) || echo s) from $UPSTREAM (${SYNCED:0:12}..${UPSTREAM_SHA:0:12})."
             if [[ -s "$RUNNER_TEMP/conflicts.txt" ]]; then
               echo
-              echo "Conflicts finished by Claude in:"
+              if [[ "$FIXER_RAN" == true ]]; then
+                echo "Conflicts finished by .github/scripts/ai_heal_ksu.py in:"
+              else
+                echo "Conflicts finished by Claude in:"
+              fi
               sed 's/^/  /' "$RUNNER_TEMP/conflicts.txt"
             fi
             echo
@@ -328,6 +360,13 @@ jobs:
         if: steps.merge.outputs.state == 'merging'
         run: bash .github/scripts/compile-test.sh
 
+      - name: Check the kernel's copy of uapi/
+        id: uapi
+        if: steps.merge.outputs.state == 'merging'
+        run: |
+          set -o pipefail
+          python3 -I .github/scripts/check-uapi.py 2>&1 | tee "$RUNNER_TEMP/uapi-check.txt"
+
       - name: Publish
         if: steps.merge.outputs.state == 'merging'
         env:
@@ -335,6 +374,7 @@ jobs:
           PENDING: ${{ steps.merge.outputs.pending }}
           UAPI_BEHIND: ${{ steps.merge.outputs.uapi_behind }}
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream }}
+          FIXER_RAN: ${{ steps.fixer.outcome == 'success' }}
           CLAUDE_RAN: ${{ steps.claude.outcome == 'success' }}
         run: |
           head=$(git rev-parse HEAD)
@@ -346,7 +386,7 @@ jobs:
           git push -f origin "HEAD:refs/heads/$STAGING"
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           {
-            echo "tiann/KernelSU \`${UPSTREAM_SHA:0:12}\` đã được đưa vào \`$STAGING\` (\`${head:0:12}\`) và KernelSU vẫn biên dịch được vào kernel thử (\`$KERNEL_BRANCH\`, \`$KERNEL_DEFCONFIG\`)."
+            echo "tiann/KernelSU \`${UPSTREAM_SHA:0:12}\` đã được đưa vào \`$STAGING\` (\`${head:0:12}\`). KernelSU vẫn biên dịch được vào kernel thử (\`$KERNEL_BRANCH\`, \`$KERNEL_DEFCONFIG\`) và bản uapi của kernel khớp uapi/."
             echo
             echo "Lý do phải chờ:"
             if [[ "$PENDING" == true ]]; then
@@ -362,16 +402,22 @@ jobs:
               echo "- uapi/ của nhánh này khác tiann, mà tiann lại sửa ksud hoặc JNI của manager: code mới có thể gọi thứ kernel này chưa có."
             fi
             echo
-            if [[ "$CLAUDE_RAN" == true ]]; then
+            if [[ "$FIXER_RAN" == true ]]; then
+              echo "Bước AI (\`.github/scripts/ai_heal_ksu.py\`) đã chạy: giải xung đột (nếu có) rồi kiểm tra lại cho đến khi qua; ghi chú ở dưới."
+            elif [[ "$CLAUDE_RAN" == true ]]; then
               echo "Claude đã xem lại và hoàn tất phần này."
-            elif [[ "$HAS_AI" != true ]]; then
-              echo "Chưa có ANTHROPIC_API_KEY hay CLAUDE_CODE_OAUTH_TOKEN, nên chưa có AI xem lại."
+            elif [[ "$HAS_FIXER" != true && "$HAS_AI" != true ]]; then
+              echo "Chưa cấu hình AI (secret AI_API_KEY cùng AI_API_URL và AI_MODEL, hoặc ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN), nên chưa có AI xem lại."
             fi
             echo
             echo "- Thay đổi: $url/compare/$TARGET...$STAGING"
             echo "- Lần chạy: $url/actions/runs/$GITHUB_RUN_ID"
             echo
             echo "Muốn thử trước: trong builder đổi setupArg của KernelSU thành \`$STAGING\` rồi build. Muốn nhận: Actions → $GITHUB_WORKFLOW → Run workflow, tick **promote**."
+            if [[ -f "$RUNNER_TEMP/ai-notes.md" ]]; then
+              echo
+              cat "$RUNNER_TEMP/ai-notes.md"
+            fi
             if [[ -f "$RUNNER_TEMP/sync-notes.md" ]]; then
               echo
               echo "### Ghi chú của Claude"
@@ -411,10 +457,17 @@ jobs:
         if: failure()
         env:
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream }}
+          UAPI_FAILED: ${{ steps.uapi.outcome == 'failure' }}
         run: |
           body="Lần đồng bộ tiann/KernelSU \`${UPSTREAM_SHA:0:12}\` không xong, \`$TARGET\` giữ nguyên: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if [[ -s "$RUNNER_TEMP/conflicts.txt" && "$HAS_AI" != true ]]; then
-            body="$body"$'\n\n'"Có xung đột mà chưa có ANTHROPIC_API_KEY hay CLAUDE_CODE_OAUTH_TOKEN để AI xử lý:"$'\n'"$(sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt")"
+          if [[ -s "$RUNNER_TEMP/conflicts.txt" && "$HAS_AI" != true && "$HAS_FIXER" != true ]]; then
+            body="$body"$'\n\n'"Có xung đột mà chưa cấu hình AI (secret AI_API_KEY cùng AI_API_URL và AI_MODEL, hoặc ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN) để xử lý:"$'\n'"$(sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt")"
+          fi
+          if [[ "$UAPI_FAILED" == true && -s "$RUNNER_TEMP/uapi-check.txt" ]]; then
+            body="$body"$'\n\n'"Bản uapi của kernel không khớp uapi/:"$'\n\n```\n'"$(head -c 6000 "$RUNNER_TEMP/uapi-check.txt")"$'\n```'
+          fi
+          if [[ -f "$RUNNER_TEMP/ai-notes.md" ]]; then
+            body="$body"$'\n\n'"$(head -c 20000 "$RUNNER_TEMP/ai-notes.md")"
           fi
           echo "$body" >> "$GITHUB_STEP_SUMMARY"
           post() {
