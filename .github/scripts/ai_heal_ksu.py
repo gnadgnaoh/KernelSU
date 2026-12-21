@@ -128,6 +128,8 @@ CONFIG_KSU_TAMPER_SYSCALL_TABLE=y. Rules for this branch:
   rule.
 - Files this branch deleted are GKI-only and stay deleted."""
 
+WHOLE_FILE_CHARS = int(os.environ.get("AI_WHOLE_FILE_CHARS", "120000"))
+
 SYSTEM_HUNKS = BRANCH_CONTEXT + """
 
 You are given conflict hunks from applying tiann's latest changes. Each hunk
@@ -137,11 +139,16 @@ the text that replaces the whole hunk: OURS with tiann's change carried over
 where it belongs, or OURS unchanged when tiann's change does not apply here.
 Keep the lines outside the hunk in mind: the Before/After context is not part
 of the hunk and must not be repeated. Never output conflict markers.
-If a hunk cannot be resolved safely, set cannot_fix to true.
+If carrying tiann's change over also needs changes outside the hunks (for
+example in a function this branch has in place of tiann's), make them with
+edits to .c and .h files under kernel/, using the whole files given below:
+each search text must be copied exactly from outside the hunks and match once.
+Set cannot_fix to true only if even that cannot make the port right.
 Return only this JSON object:
 {"summary": "<1-3 sentences in Vietnamese: what was taken from tiann, what this branch kept>",
  "cannot_fix": false,
- "resolutions": [{"id": 0, "replacement": "<exact text>"}]}"""
+ "resolutions": [{"id": 0, "replacement": "<exact text>"}],
+ "edits": [{"path": "kernel/...", "search": "exact unique text", "replace": "new text"}]}"""
 
 SYSTEM_FIX = BRANCH_CONTEXT + """
 
@@ -508,8 +515,12 @@ def hunk_payload(gid, rel, idx, count, text, m):
     return "\n".join(parts) + "\n"
 
 
+def said_cannot(res):
+    return str(res.get("cannot_fix")).strip().lower() in ("true", "1", "yes")
+
+
 def resolve_conflicts(files, client):
-    states, items = {}, []
+    states, items, extra = {}, [], []
     for rel in files:
         path = ROOT / rel
         if not path.is_file():
@@ -546,14 +557,23 @@ def resolve_conflicts(files, client):
             for rel in files_here)
         prompt = (f"## tiann commits being taken in\n{tiann_log(limit=80)}\n\n{context}\n\n"
                   f"## Conflict hunks (request {n} of {len(batches)})\n" + "\n".join(it[3] for it in batch))
+        whole, budget = [], WHOLE_FILE_CHARS
+        for rel in files_here:
+            body = states[rel][0]
+            if fix_target_ok(rel) and len(body) <= budget:
+                whole.append(f"### This branch's whole {rel}, conflicts marked\n````\n{body}\n````")
+                budget -= len(body)
+        if whole:
+            prompt += "\n\n## Whole files, for edits outside the hunks\n" + "\n".join(whole)
         res = client.ask([{"role": "system", "content": SYSTEM_HUNKS}, {"role": "user", "content": prompt}])
-        if res.get("cannot_fix"):
+        if said_cannot(res):
             raise RuntimeError(f"the AI could not resolve these hunks: {str(res.get('summary', ''))[:500]}")
         if res.get("summary"):
             notes["summaries"].append(str(res["summary"])[:1000])
         for r in res.get("resolutions") or []:
             if isinstance(r, dict) and isinstance(r.get("id"), int) and isinstance(r.get("replacement"), str):
                 answers[r["id"]] = r["replacement"].replace("\r\n", "\n")
+        extra += [ed for ed in res.get("edits") or [] if isinstance(ed, dict)]
     for rel, (text, matches) in states.items():
         out, pos = [], 0
         for idx, m in enumerate(matches):
@@ -575,6 +595,12 @@ def resolve_conflicts(files, client):
         git("add", "--", rel)
         notes["resolved"].append(f"{rel} ({len(matches)} hunk)")
         log(f"  resolved {rel} ({len(matches)} hunk(s))")
+    for ed in extra:
+        ok, msg = apply_edit(ed)
+        log(f"  {msg} (outside the hunks)")
+        if not ok:
+            raise RuntimeError(f"could not apply the AI's edit outside the hunks: {msg}")
+        notes["resolved"].append(f"{msg} (ngoài vùng xung đột)")
 
 
 def changed_files():
@@ -761,7 +787,7 @@ def fix_round(rnd, report, locations, client):
         items = res["inspect"] if isinstance(res["inspect"], list) else [res["inspect"]]
         answers = [f"### {i}: {json.dumps(it)[:200]}\n{inspect(it)}" for i, it in enumerate(items[:5], 1)]
         messages.append({"role": "user", "content": capped("\n\n".join(answers), 40000) + "\n\nNow return the edits JSON."})
-    if res.get("cannot_fix"):
+    if said_cannot(res):
         raise RuntimeError(f"the AI could not fix the checks: {str(res.get('summary', ''))[:500]}")
     applied = []
     for ed in res.get("edits") or []:
