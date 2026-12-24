@@ -14,7 +14,7 @@ $(info -- MDIR: $(MDIR))
 
 # tiann's version number for the tiann/KernelSU commit taken in last
 # (30000 + its commit count); the sync workflow keeps it up to date.
-CFLAGS_ksu.o += -DKSU_VERSION=32776
+CFLAGS_ksu.o += -DKSU_VERSION=32777
 
 KSU_PACKAGE_NAME := me.weishu.kernelsu
 KSU_EXPECTED_SIZE := 0x033b
