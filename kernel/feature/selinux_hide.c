@@ -273,26 +273,27 @@ static int ksu_prepare_fake_status_page()
 static int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp) __read_mostly = nullptr;
 static __nocfi int ksu_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
+	int ret = sel_open_handle_status_fn(inode, filp);
+	if (ret)
+		return ret;
+
 	if (unlikely(!ksu_selinux_hide_enabled))
-		goto orig_page;
+		return 0;
 
 	if (!ksu_is_seccomp_enabled())
-		goto orig_page;
+		return 0;
 
 	if (current_uid().val < 10000)
-		goto orig_page;
+		return 0;
 
 	assume(!!ksu_fake_status_page);
 	if (unlikely(!ksu_fake_status_page))
-		goto orig_page;
+		return 0;
 
 	filp->private_data = ksu_fake_status_page;
 
 	pr_info("selinux_hide: sel_open_handle_status: served fake_page\n");
 	return 0;
-
-orig_page:
-	return sel_open_handle_status_fn(inode, filp);
 }
 
 static void ksu_init_hook_sel_handle_status_ops_open()
