@@ -1234,6 +1234,8 @@ bool ksu_genfscon(struct policydb *db, const char *fs_name, const char *path,
 
 void ksu_destroy_sepolicy(struct selinux_policy *pol)
 {
+	if (!pol)
+		return;
 	policydb_destroy(&pol->policydb);
 	kfree(pol);
 }
