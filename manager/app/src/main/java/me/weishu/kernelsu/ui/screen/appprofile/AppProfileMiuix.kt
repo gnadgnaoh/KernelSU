@@ -77,7 +77,7 @@ import top.yukonga.miuix.kmp.glass.GlassPopupItem
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.ChevronBackward
-import top.yukonga.miuix.kmp.icon.symbol.ContactsCircle
+import top.yukonga.miuix.kmp.icon.symbol.ContactsCircleFill
 import top.yukonga.miuix.kmp.icon.symbol.MoreCircle
 import top.yukonga.miuix.kmp.icon.symbol.PrivacySecurity
 import top.yukonga.miuix.kmp.preference.SwitchPreference
@@ -580,7 +580,7 @@ private fun ProfileBox(
             items = list,
             startAction = {
                 Icon(
-                    imageVector = MiuixIcons.Symbol.ContactsCircle.toImageVector(),
+                    imageVector = MiuixIcons.Symbol.ContactsCircleFill.toImageVector(),
                     modifier = Modifier.padding(end = 4.dp),
                     contentDescription = null,
                     tint = colorScheme.onBackground
